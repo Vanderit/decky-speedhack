@@ -71,7 +71,10 @@ interface SetStopsResult {
   status: StatusResult;
 }
 
-const getState = callable<[app_id: string, show_all: boolean], StateResult>("get_state");
+const getState = callable<
+  [app_id: string, show_all: boolean, fast_poll: boolean],
+  StateResult
+>("get_state");
 const selectProcess = callable<[pid: number], StatusResult>("select_process");
 const attachAndSet = callable<
   [pid: number, enabled: boolean, multiplier: number | null, scale_realtime: boolean | null],
@@ -159,6 +162,9 @@ function Content() {
   const [busy, setBusy] = useState<boolean>(false);
   const [focusedProcPid, setFocusedProcPid] = useState<number | null>(null);
 
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const visibleRef = useRef<boolean>(true);
+  const viewRef = useRef<View>("main");
   const mountedRef = useRef<boolean>(true);
   const lastProcKeyRef = useRef<string>("");
   const stopsRef = useRef<number[]>(DEFAULT_STOPS);
@@ -168,6 +174,10 @@ function Content() {
   useEffect(() => {
     stopsRef.current = speedStops;
   }, [speedStops]);
+
+  useEffect(() => {
+    viewRef.current = view;
+  }, [view]);
 
   const applyStatusSafe = useCallback((res: StatusResult) => {
     if (!mountedRef.current || !isValidStatus(res)) return;
@@ -180,12 +190,16 @@ function Content() {
   }, []);
 
   const refreshAll = useCallback(
-    async (appOverride?: SteamRunningApp | null, showAllOverride?: boolean) => {
+    async (
+      appOverride?: SteamRunningApp | null,
+      showAllOverride?: boolean,
+      fastPoll: boolean = false
+    ) => {
       try {
         const app = appOverride !== undefined ? appOverride : getCurrentRunningApp();
         const appId = app?.appid ? String(app.appid) : "";
         const wantAll = showAllOverride !== undefined ? showAllOverride : showAllProcs;
-        const data = await getState(appId, wantAll);
+        const data = await getState(appId, wantAll, fastPoll);
         if (!mountedRef.current) return;
 
         const nextStops = normalizeStops(data.speed_stops);
@@ -268,13 +282,30 @@ function Content() {
 
   useEffect(() => {
     mountedRef.current = true;
-    void refreshAll();
+    const doc = rootRef.current?.ownerDocument ?? document;
+    visibleRef.current = !doc.hidden;
+
+    const onVisibilityChange = () => {
+      const visible = !doc.hidden;
+      visibleRef.current = visible;
+      if (visible) {
+        setRunningApp(getCurrentRunningApp());
+        void refreshAll(undefined, undefined, false);
+      }
+    };
+    doc.addEventListener("visibilitychange", onVisibilityChange);
+
+    void refreshAll(undefined, undefined, false);
     const timer = window.setInterval(() => {
+      if (!visibleRef.current) return;
+      if (viewRef.current === "settings") return;
       setRunningApp(getCurrentRunningApp());
-      void refreshAll();
+      const useFastPoll = viewRef.current === "main";
+      void refreshAll(undefined, undefined, useFastPoll);
     }, 3000);
     return () => {
       mountedRef.current = false;
+      doc.removeEventListener("visibilitychange", onVisibilityChange);
       window.clearInterval(timer);
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
@@ -440,7 +471,12 @@ function Content() {
 
   const handleToggleShowAll = (nextVal: boolean) => {
     setShowAllProcs(nextVal);
-    void refreshAll(undefined, nextVal);
+    void refreshAll(undefined, nextVal, false);
+  };
+
+  const openProcessesView = () => {
+    setView("processes");
+    void refreshAll(undefined, undefined, false);
   };
 
   const applyStopsResult = useCallback(
@@ -534,11 +570,12 @@ function Content() {
   // --- Process Picker Sub-View ---
   if (view === "processes") {
     return (
-      <Focusable
-        autoFocus
-        noFocusRing
-        onCancelButton={() => setView("main")}
-      >
+      <div ref={rootRef}>
+        <Focusable
+          autoFocus
+          noFocusRing
+          onCancelButton={() => setView("main")}
+        >
         <style>{uiFocusCss}</style>
         <PanelSection title="Выбор процесса">
           {processes.length === 0 ? (
@@ -628,7 +665,7 @@ function Content() {
           </PanelSectionRow>
 
           <PanelSectionRow>
-            <ButtonItem layout="below" disabled={busy} onClick={() => void refreshAll()}>
+            <ButtonItem layout="below" disabled={busy} onClick={() => void refreshAll(undefined, undefined, false)}>
               Обновить
             </ButtonItem>
           </PanelSectionRow>
@@ -640,17 +677,19 @@ function Content() {
           </PanelSectionRow>
         </PanelSection>
       </Focusable>
+      </div>
     );
   }
 
   // --- Settings Sub-View ---
   if (view === "settings") {
     return (
-      <Focusable
-        autoFocus
-        noFocusRing
-        onCancelButton={() => setView("main")}
-      >
+      <div ref={rootRef}>
+        <Focusable
+          autoFocus
+          noFocusRing
+          onCancelButton={() => setView("main")}
+        >
         <PanelSection title="Значения ползунка">
           {speedStops.map((val) => {
             const isDefault = Math.abs(val - 1) < 0.001;
@@ -736,6 +775,7 @@ function Content() {
           </PanelSectionRow>
         </PanelSection>
       </Focusable>
+      </div>
     );
   }
 
@@ -747,7 +787,7 @@ function Content() {
       : `Готов (${formatStop(multiplier)}x)`;
 
   return (
-    <>
+    <div ref={rootRef}>
       <style>{uiFocusCss + dynamicSliderCss}</style>
 
       <PanelSection>
@@ -765,7 +805,7 @@ function Content() {
           >
             <DialogButton
               className="decky-sh-proc-btn"
-              onClick={() => setView("processes")}
+              onClick={openProcessesView}
               style={{
                 flex: 1,
                 minWidth: 0,
@@ -904,7 +944,7 @@ function Content() {
           </div>
         </PanelSectionRow>
       </PanelSection>
-    </>
+    </div>
   );
 }
 

@@ -20,11 +20,11 @@ try:
 except ImportError:
     SettingsManager = None  # type: ignore[assignment,misc]
 
-SH_MAGIC = 0x44534832
-SH_VERSION = 2
-SH_SCALE_ONE = 10000
-SH_MIN_MULT_FP = 500      # 0.05x
-SH_MAX_MULT_FP = 500000   # 50.0x
+SH_MAGIC = 0x44534833
+SH_VERSION = 3
+SH_SCALE_ONE = 65536      # 1 << 16 (power-of-two fixed point)
+SH_MIN_MULT_FP = 3277     # ~0.05x
+SH_MAX_MULT_FP = 3276800  # 50.0x
 SH_MIN_MULT = 0.05
 SH_MAX_MULT = 50.0
 
@@ -454,8 +454,11 @@ class Plugin:
         self.last_error: str = ""
         self._user_selected: bool = False
         self._last_app_id: str = ""
-        # Session-scoped in-memory speed memory keyed by (pid, start_time) — never persisted to disk
+        # Session-scoped in-memory caches keyed by (pid, start_time) — never persisted to disk
         self._pid_speeds: Dict[Tuple[int, int], float] = {}
+        self._arch_cache: Dict[Tuple[int, int], str] = {}
+        self._gpu_true_keys: Set[Tuple[int, int]] = set()
+        self._last_processes: List[Dict[str, Any]] = []
         self._op_lock: asyncio.Lock = asyncio.Lock()
         self.settings: Any = None
         self.plugin_dir: str = getattr(
@@ -502,10 +505,29 @@ class Plugin:
         self.selected_key = cur_key
         return cur_key
 
-    def _prune_pid_speeds(self) -> None:
-        dead = [k for k in self._pid_speeds if _proc_key(k[0]) != k]
-        for k in dead:
-            self._pid_speeds.pop(k, None)
+    def _get_arch_cached(self, key: Tuple[int, int]) -> str:
+        cached = self._arch_cache.get(key)
+        if cached is not None:
+            return cached
+        arch = _detect_arch(key[0])
+        self._arch_cache[key] = arch
+        return arch
+
+    def _has_gpu_cached(self, key: Tuple[int, int]) -> bool:
+        if key in self._gpu_true_keys:
+            return True
+        has_gpu = _has_gpu_fd(key[0])
+        if has_gpu:
+            self._gpu_true_keys.add(key)
+        return has_gpu
+
+    def _prune_caches(self) -> None:
+        all_keys: Set[Tuple[int, int]] = set(self._pid_speeds.keys()) | set(self._arch_cache.keys()) | self._gpu_true_keys
+        for k in all_keys:
+            if _proc_key(k[0]) != k:
+                self._pid_speeds.pop(k, None)
+                self._arch_cache.pop(k, None)
+                self._gpu_true_keys.discard(k)
 
     def _write_shm(self, pid: int, enabled: bool, multiplier: float, scale_realtime: bool) -> bool:
         path = _shm_host_path(pid)
@@ -631,7 +653,7 @@ class Plugin:
             return {"ok": False, "error": str(e)}
 
     def _scan_processes(self, app_id: str = "", show_all: bool = False) -> Dict[str, Any]:
-        self._prune_pid_speeds()
+        self._prune_caches()
 
         app_id_str = str(app_id).strip() if app_id else ""
         if app_id_str == "0":
@@ -733,7 +755,8 @@ class Plugin:
                 if ".exe" not in name_low:
                     continue
 
-            has_gpu = _has_gpu_fd(pid)
+            pkey = (pid, st["start_time"])
+            has_gpu = self._has_gpu_cached(pkey)
             env: Dict[str, str] = {}
             proc_app_id = app_id_str
 
@@ -780,8 +803,7 @@ class Plugin:
                 continue
 
             runtime = _detect_runtime_type(cmdline, comm, env)
-            arch = _detect_arch(pid)
-            pkey = (pid, st["start_time"])
+            arch = self._get_arch_cached(pkey)
 
             candidates.append(
                 {
@@ -836,6 +858,8 @@ class Plugin:
                     self.selected_arch = c["arch"]
                     break
 
+        self._last_processes = top
+
         return {
             "processes": top,
             "selected_pid": self.selected_pid,
@@ -860,7 +884,7 @@ class Plugin:
                     self.attached_pid = None
                     self.attached_key = None
                     self.enabled = False
-            self.selected_arch = _detect_arch(self.selected_pid)
+            self.selected_arch = self._get_arch_cached(cur_key)
 
         arch_out = "32" if shm.get("is_32bit") else self.selected_arch
 
@@ -885,7 +909,28 @@ class Plugin:
     async def list_processes(self, app_id: str = "", show_all: bool = False) -> Dict[str, Any]:
         return await asyncio.to_thread(self._scan_processes, app_id, bool(show_all))
 
-    async def get_state(self, app_id: str = "", show_all: bool = False) -> Dict[str, Any]:
+    async def get_state(self, app_id: str = "", show_all: bool = False, fast_poll: bool = False) -> Dict[str, Any]:
+        app_id_str = str(app_id).strip() if app_id else ""
+        if app_id_str == "0":
+            app_id_str = ""
+
+        if fast_poll and not show_all:
+            cur_key = await asyncio.to_thread(self._sync_selected_instance)
+            if (
+                cur_key is not None
+                and (self.attached_pid == self.selected_pid or cur_key in self._gpu_true_keys)
+                and (not app_id_str or app_id_str == self._last_app_id)
+                and any(p.get("pid") == self.selected_pid for p in self._last_processes)
+            ):
+                status = await asyncio.to_thread(self._build_status_sync)
+                return {
+                    "processes": self._last_processes,
+                    "selected_pid": self.selected_pid,
+                    "active_app_id": self._last_app_id or app_id_str,
+                    "status": status,
+                    "speed_stops": list(self.speed_stops),
+                }
+
         scan = await asyncio.to_thread(self._scan_processes, app_id, bool(show_all))
         status = await asyncio.to_thread(self._build_status_sync)
         return {
@@ -938,7 +983,7 @@ class Plugin:
             self.selected_pid = pid
             self.selected_key = new_key
             self._user_selected = True
-            self.selected_arch = await asyncio.to_thread(_detect_arch, pid)
+            self.selected_arch = await asyncio.to_thread(self._get_arch_cached, new_key)
             # Restore remembered speed for this exact (pid, start_time), else default to 1.0
             self.multiplier = self._pid_speeds.get(new_key, 1.0)
             if self.attached_key != new_key:
@@ -973,7 +1018,7 @@ class Plugin:
                 prev_mult = self._pid_speeds.get(self.attached_key, self.multiplier) if self.attached_key else self.multiplier
                 self._write_shm(self.attached_pid, False, prev_mult, self.scale_realtime)
 
-            arch = await asyncio.to_thread(_detect_arch, pid)
+            arch = await asyncio.to_thread(self._get_arch_cached, cur_key)
             self.selected_pid = pid
             self.selected_key = cur_key
             self.selected_arch = arch

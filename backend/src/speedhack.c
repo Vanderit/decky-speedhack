@@ -37,17 +37,26 @@ typedef int (*clock_gettime_fn)(clockid_t clk_id, struct timespec *tp);
 typedef int (*gettimeofday_fn)(struct timeval *tv, void *tz);
 typedef time_t (*time_fn)(time_t *tloc);
 
-typedef struct {
-    volatile unsigned char lock;
+/*
+ * Cache-line aligned TimeAnchor using a 32-bit-atomic Seqlock.
+ * Splitting 64-bit timestamps into lo/hi uint32_t pairs avoids 64-bit atomic
+ * intrinsics (no libatomic dependency on i386) while staying C11 data-race free.
+ */
+typedef struct __attribute__((aligned(64))) {
+    volatile unsigned char write_lock;
     uint8_t  initialized;
     uint8_t  ever_scaled;
     uint8_t  pad;
+    uint32_t seq;
     uint32_t last_mult_fp;
-    uint64_t base_real_ns;
-    uint64_t base_scaled_ns;
+    uint32_t base_real_lo;
+    uint32_t base_real_hi;
+    uint32_t base_scaled_lo;
+    uint32_t base_scaled_hi;
 } TimeAnchor;
 
 #define MAX_CLOCK_SLOTS 16
+#define SH_SKEW_CLAMP_NS 1000000000ULL /* 1s tolerance for cross-thread scheduling skew */
 
 static clock_gettime_fn g_real_clock_gettime = NULL;
 static gettimeofday_fn  g_real_gettimeofday  = NULL;
@@ -59,22 +68,36 @@ static long             g_page_size          = 4096;
 static uint32_t         g_hooks_linux        = 0;
 static uint32_t         g_hooks_wine         = 0;
 static uint32_t         g_is_wine            = 0;
-static uint32_t         g_call_counter       = 0;
 
-static _Thread_local int g_in_hook           = 0;
+/* Single TLS slot combines recursion guard and batched call counter */
+static _Thread_local struct {
+    int      in_hook;
+    uint32_t calls;
+} g_tls = { 0, 0 };
 
 static TimeAnchor g_clock_anchors[MAX_CLOCK_SLOTS];
 static TimeAnchor g_gtod_anchor;
 static TimeAnchor g_time_anchor;
 
 static inline void anchor_lock(TimeAnchor *a) {
-    while (__atomic_test_and_set(&a->lock, __ATOMIC_ACQUIRE)) {
+    while (__atomic_test_and_set(&a->write_lock, __ATOMIC_ACQUIRE)) {
         __asm__ volatile("pause" ::: "memory");
     }
 }
 
 static inline void anchor_unlock(TimeAnchor *a) {
-    __atomic_clear(&a->lock, __ATOMIC_RELEASE);
+    __atomic_clear(&a->write_lock, __ATOMIC_RELEASE);
+}
+
+static inline uint64_t load_u64_pair(const uint32_t *lo_p, const uint32_t *hi_p) {
+    uint32_t lo = __atomic_load_n(lo_p, __ATOMIC_RELAXED);
+    uint32_t hi = __atomic_load_n(hi_p, __ATOMIC_RELAXED);
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static inline void store_u64_pair(uint32_t *lo_p, uint32_t *hi_p, uint64_t v) {
+    __atomic_store_n(lo_p, (uint32_t)(v & 0xFFFFFFFFULL), __ATOMIC_RELAXED);
+    __atomic_store_n(hi_p, (uint32_t)(v >> 32), __ATOMIC_RELAXED);
 }
 
 static inline uint64_t ts_to_ns(const struct timespec *ts) {
@@ -98,14 +121,18 @@ static inline int raw_clock_gettime(clockid_t clk_id, struct timespec *tp) {
 #endif
 }
 
-/* Pure 64-bit integer fixed-point scaling (zero FPU/x87/SSE state touched) */
+/* Pure integer power-of-two fixed-point scaling (>> 16, zero division, zero FPU/SSE) */
 static inline uint64_t mul_scale_u64(uint64_t delta, uint32_t mult_fp) {
     if (mult_fp == SH_SCALE_ONE) {
         return delta;
     }
-    uint64_t q = delta / (uint64_t)SH_SCALE_ONE;
-    uint64_t r = delta % (uint64_t)SH_SCALE_ONE;
-    return q * (uint64_t)mult_fp + (r * (uint64_t)mult_fp) / (uint64_t)SH_SCALE_ONE;
+#if defined(__SIZEOF_INT128__)
+    return (uint64_t)(((__uint128_t)delta * (uint64_t)mult_fp) >> SH_SCALE_SHIFT);
+#else
+    uint64_t hi = delta >> SH_SCALE_SHIFT;
+    uint64_t lo = delta & ((1ULL << SH_SCALE_SHIFT) - 1ULL);
+    return hi * (uint64_t)mult_fp + ((lo * (uint64_t)mult_fp) >> SH_SCALE_SHIFT);
+#endif
 }
 
 static inline uint32_t get_effective_mult_fp(int is_realtime) {
@@ -130,64 +157,116 @@ static inline uint32_t get_effective_mult_fp(int is_realtime) {
 }
 
 static uint64_t scale_ns(TimeAnchor *anchor, uint64_t real_ns, uint32_t mult_fp) {
-    /* Lock-free fast path while speedhack has never been activated on this clock */
+    /* Ultra-fast lock-free bypass until speedhack is first activated on this clock */
     if (!__atomic_load_n(&anchor->ever_scaled, __ATOMIC_RELAXED) && mult_fp == SH_SCALE_ONE) {
         return real_ns;
     }
 
+    /* Lock-free Seqlock reader fast path (zero atomic writes in steady state) */
+    for (;;) {
+        uint32_t s1 = __atomic_load_n(&anchor->seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) {
+            __asm__ volatile("pause" ::: "memory");
+            continue;
+        }
+
+        uint8_t  init = __atomic_load_n(&anchor->initialized, __ATOMIC_RELAXED);
+        uint32_t lm   = __atomic_load_n(&anchor->last_mult_fp, __ATOMIC_RELAXED);
+        uint64_t br   = load_u64_pair(&anchor->base_real_lo, &anchor->base_real_hi);
+        uint64_t bs   = load_u64_pair(&anchor->base_scaled_lo, &anchor->base_scaled_hi);
+
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&anchor->seq, __ATOMIC_RELAXED);
+        if (s1 != s2) {
+            continue;
+        }
+
+        if (init && mult_fp == lm) {
+            if (real_ns >= br) {
+                return bs + mul_scale_u64(real_ns - br, lm);
+            }
+            if (br - real_ns < SH_SKEW_CLAMP_NS) {
+                /* Small cross-thread skew: clamp monotonically without mutating anchor */
+                return bs;
+            }
+        }
+        break;
+    }
+
+    /* Writer slow path: initialize, change multiplier, or handle >= 1s backwards clock step */
     anchor_lock(anchor);
+
+    uint8_t  init = __atomic_load_n(&anchor->initialized, __ATOMIC_RELAXED);
+    uint32_t lm   = __atomic_load_n(&anchor->last_mult_fp, __ATOMIC_RELAXED);
+    uint64_t br   = load_u64_pair(&anchor->base_real_lo, &anchor->base_real_hi);
+    uint64_t bs   = load_u64_pair(&anchor->base_scaled_lo, &anchor->base_scaled_hi);
+
+    if (init && mult_fp == lm) {
+        if (real_ns >= br) {
+            uint64_t out = bs + mul_scale_u64(real_ns - br, lm);
+            anchor_unlock(anchor);
+            return out;
+        }
+        if (br - real_ns < SH_SKEW_CLAMP_NS) {
+            anchor_unlock(anchor);
+            return bs;
+        }
+    }
+
+    uint32_t s = __atomic_load_n(&anchor->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&anchor->seq, s + 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+
+    uint64_t new_br;
+    uint64_t new_bs;
+    if (!init) {
+        new_br = real_ns;
+        new_bs = real_ns;
+    } else if (real_ns < br) {
+        if (br - real_ns < SH_SKEW_CLAMP_NS) {
+            /* Keep anchor at br/bs on minor scheduling skew while updating multiplier */
+            new_br = br;
+            new_bs = bs;
+        } else {
+            /* External backwards jump >= 1s (e.g. NTP step): re-anchor monotonically */
+            new_br = real_ns;
+            new_bs = bs;
+        }
+    } else {
+        new_bs = bs + mul_scale_u64(real_ns - br, lm);
+        new_br = real_ns;
+    }
+
     if (mult_fp != SH_SCALE_ONE) {
         __atomic_store_n(&anchor->ever_scaled, 1u, __ATOMIC_RELAXED);
     }
+    store_u64_pair(&anchor->base_real_lo, &anchor->base_real_hi, new_br);
+    store_u64_pair(&anchor->base_scaled_lo, &anchor->base_scaled_hi, new_bs);
+    __atomic_store_n(&anchor->last_mult_fp, mult_fp, __ATOMIC_RELAXED);
+    __atomic_store_n(&anchor->initialized, 1u, __ATOMIC_RELAXED);
 
-    if (!anchor->initialized) {
-        anchor->initialized    = 1;
-        anchor->base_real_ns   = real_ns;
-        anchor->base_scaled_ns = real_ns;
-        anchor->last_mult_fp   = mult_fp;
-        anchor_unlock(anchor);
-        return real_ns;
-    }
-
-    if (real_ns < anchor->base_real_ns) {
-        /* Clock stepped backwards externally: re-anchor cleanly */
-        anchor->base_real_ns = real_ns;
-        anchor->last_mult_fp = mult_fp;
-        uint64_t out = anchor->base_scaled_ns;
-        anchor_unlock(anchor);
-        return out;
-    }
-
-    uint64_t delta_real = real_ns - anchor->base_real_ns;
-    uint64_t scaled = anchor->base_scaled_ns + mul_scale_u64(delta_real, anchor->last_mult_fp);
-
-    if (mult_fp != anchor->last_mult_fp) {
-        /* Re-anchor so changing multiplier never causes time jumps */
-        anchor->base_real_ns   = real_ns;
-        anchor->base_scaled_ns = scaled;
-        anchor->last_mult_fp   = mult_fp;
-    }
-
+    __atomic_store_n(&anchor->seq, s + 2u, __ATOMIC_RELEASE);
     anchor_unlock(anchor);
-    return scaled;
+    return new_bs;
 }
 
 static inline void bump_heartbeat(void) {
-    SpeedhackState *st = __atomic_load_n(&g_state, __ATOMIC_ACQUIRE);
-    if (!st) return;
-    uint32_t c = __atomic_add_fetch(&g_call_counter, 1u, __ATOMIC_RELAXED);
-    if ((c & 0xFFu) == 0u) {
-        __atomic_store_n(&st->heartbeat, c, __ATOMIC_RELAXED);
+    uint32_t c = ++g_tls.calls;
+    if ((c & 0xFFFu) == 0u) {
+        SpeedhackState *st = __atomic_load_n(&g_state, __ATOMIC_ACQUIRE);
+        if (st) {
+            __atomic_add_fetch(&st->heartbeat, 4096u, __ATOMIC_RELAXED);
+        }
     }
 }
 
 /* --- Hooked functions --- */
 
 static int hook_clock_gettime(clockid_t clk_id, struct timespec *tp) {
-    if (!tp || g_in_hook) {
+    if (!tp || g_tls.in_hook) {
         return raw_clock_gettime(clk_id, tp);
     }
-    g_in_hook = 1;
+    g_tls.in_hook = 1;
     int rc = raw_clock_gettime(clk_id, tp);
     if (rc == 0 && tp->tv_sec >= 0 && tp->tv_nsec >= 0 && tp->tv_nsec < 1000000000L) {
         int should_scale = 0;
@@ -214,7 +293,7 @@ static int hook_clock_gettime(clockid_t clk_id, struct timespec *tp) {
             }
         }
     }
-    g_in_hook = 0;
+    g_tls.in_hook = 0;
     return rc;
 }
 
@@ -222,10 +301,10 @@ static int hook_gettimeofday(struct timeval *tv, void *tz) {
     if (!g_real_gettimeofday) {
         return -1;
     }
-    if (!tv || g_in_hook) {
+    if (!tv || g_tls.in_hook) {
         return g_real_gettimeofday(tv, tz);
     }
-    g_in_hook = 1;
+    g_tls.in_hook = 1;
     int rc = g_real_gettimeofday(tv, tz);
     if (rc == 0 && tv->tv_sec >= 0 && tv->tv_usec >= 0 && tv->tv_usec < 1000000L) {
         uint32_t mult_fp = get_effective_mult_fp(1);
@@ -235,7 +314,7 @@ static int hook_gettimeofday(struct timeval *tv, void *tz) {
         tv->tv_usec = (suseconds_t)((scaled_ns % 1000000000ULL) / 1000ULL);
         bump_heartbeat();
     }
-    g_in_hook = 0;
+    g_tls.in_hook = 0;
     return rc;
 }
 
@@ -243,10 +322,10 @@ static time_t hook_time(time_t *tloc) {
     if (!g_real_time) {
         return (time_t)-1;
     }
-    if (g_in_hook) {
+    if (g_tls.in_hook) {
         return g_real_time(tloc);
     }
-    g_in_hook = 1;
+    g_tls.in_hook = 1;
     time_t real_t = g_real_time(NULL);
     time_t out_t = real_t;
     if (real_t >= 0) {
@@ -261,7 +340,7 @@ static time_t hook_time(time_t *tloc) {
     } else if (tloc) {
         *tloc = real_t;
     }
-    g_in_hook = 0;
+    g_tls.in_hook = 0;
     return out_t;
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "decky-speedhack",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Cheat Engine-style speedhack plugin for Decky Loader (Proton/Wine + native Linux)",
   "type": "module",
   "scripts": {
