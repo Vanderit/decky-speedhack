@@ -1,0 +1,11 @@
+{
+  "name": "Decky Speedhack",
+  "author": "Vanderit",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["utility", "speedhack", "cheat-engine", "root"],
+    "description": "Cheat Engine-style speedhack for both Proton/Wine and native Linux games on Steam Deck.",
+    "image": "https://opengraph.githubassets.com/1/SteamDeckHomebrew/PluginLoader"
+  }
+}
