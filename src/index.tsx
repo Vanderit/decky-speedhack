@@ -173,6 +173,7 @@ function Content() {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const visibleRef = useRef<boolean>(true);
   const viewRef = useRef<View>("main");
+  const showAllRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
   const lastProcKeyRef = useRef<string>("");
   const stopsRef = useRef<number[]>(DEFAULT_STOPS);
@@ -206,7 +207,7 @@ function Content() {
       try {
         const app = appOverride !== undefined ? appOverride : getCurrentRunningApp();
         const appId = app?.appid ? String(app.appid) : "";
-        const wantAll = showAllOverride !== undefined ? showAllOverride : showAllProcs;
+        const wantAll = showAllOverride !== undefined ? showAllOverride : showAllRef.current;
         const data = await getState(appId, wantAll, fastPoll);
         if (!mountedRef.current) return;
 
@@ -227,7 +228,7 @@ function Content() {
         console.error("Decky Speedhack refresh error:", e);
       }
     },
-    [showAllProcs]
+    []
   );
 
   // Subscribe to Steam app lifecycle changes
@@ -473,21 +474,34 @@ function Content() {
   };
 
   const handleToggleRealtime = async (nextVal: boolean) => {
-    const res = await setScaleRealtime(nextVal);
-    applyStatusSafe(res);
+    try {
+      const res = await setScaleRealtime(nextVal);
+      applyStatusSafe(res);
+    } catch (e) {
+      console.error("Decky Speedhack setScaleRealtime error:", e);
+    }
   };
 
   const handleToggleProtonPe = async (nextVal: boolean) => {
-    const res = await setProtonPeHooks(nextVal);
-    applyStatusSafe(res);
+    try {
+      const res = await setProtonPeHooks(nextVal);
+      applyStatusSafe(res);
+    } catch (e) {
+      console.error("Decky Speedhack setProtonPeHooks error:", e);
+    }
   };
 
   const handleToggleAllowAc = async (nextVal: boolean) => {
-    const res = await setAllowAnticheat(nextVal);
-    applyStatusSafe(res);
+    try {
+      const res = await setAllowAnticheat(nextVal);
+      applyStatusSafe(res);
+    } catch (e) {
+      console.error("Decky Speedhack setAllowAnticheat error:", e);
+    }
   };
 
   const handleToggleShowAll = (nextVal: boolean) => {
+    showAllRef.current = nextVal;
     setShowAllProcs(nextVal);
     void refreshAll(undefined, nextVal, false);
   };
@@ -530,21 +544,33 @@ function Content() {
       });
       return;
     }
-    const res = await setSpeedStops([...speedStops, rounded]);
-    applyStopsResult(res);
-    setNewStopText("");
+    try {
+      const res = await setSpeedStops([...speedStops, rounded]);
+      applyStopsResult(res);
+      setNewStopText("");
+    } catch (e) {
+      console.error("Decky Speedhack addStop error:", e);
+    }
   };
 
   const handleRemoveStop = async (val: number) => {
     if (Math.abs(val - 1) < 0.001 || speedStops.length <= 2) return;
     const next = speedStops.filter((s) => Math.abs(s - val) >= 0.001);
-    const res = await setSpeedStops(next);
-    applyStopsResult(res);
+    try {
+      const res = await setSpeedStops(next);
+      applyStopsResult(res);
+    } catch (e) {
+      console.error("Decky Speedhack removeStop error:", e);
+    }
   };
 
   const handleResetStops = async () => {
-    const res = await setSpeedStops([...DEFAULT_STOPS]);
-    applyStopsResult(res);
+    try {
+      const res = await setSpeedStops([...DEFAULT_STOPS]);
+      applyStopsResult(res);
+    } catch (e) {
+      console.error("Decky Speedhack resetStops error:", e);
+    }
   };
 
   const uiFocusCss = `

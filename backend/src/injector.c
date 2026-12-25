@@ -12,9 +12,47 @@
 #include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/user.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef NT_X86_XSTATE
+#define NT_X86_XSTATE 0x202
+#endif
+
+typedef struct {
+    __attribute__((aligned(64))) uint8_t xstate[4096];
+    size_t xstate_len;
+    struct user_fpregs_struct fpregs;
+    int mode; /* 0 = none, 1 = fpregs, 2 = xstate (AVX/YMM/XMM/x87) */
+} SavedFpState;
+
+static void save_fp_state(pid_t pid, SavedFpState *st) {
+    memset(st, 0, sizeof(*st));
+    struct iovec iov;
+    iov.iov_base = st->xstate;
+    iov.iov_len = sizeof(st->xstate);
+    if (ptrace(PTRACE_GETREGSET, pid, (void *)(uintptr_t)NT_X86_XSTATE, &iov) == 0 && iov.iov_len > 0) {
+        st->xstate_len = iov.iov_len;
+        st->mode = 2;
+        return;
+    }
+    if (ptrace(PTRACE_GETFPREGS, pid, NULL, &st->fpregs) == 0) {
+        st->mode = 1;
+    }
+}
+
+static void restore_fp_state(pid_t pid, const SavedFpState *st) {
+    if (st->mode == 2) {
+        struct iovec iov;
+        iov.iov_base = (void *)st->xstate;
+        iov.iov_len = st->xstate_len;
+        ptrace(PTRACE_SETREGSET, pid, (void *)(uintptr_t)NT_X86_XSTATE, &iov);
+    } else if (st->mode == 1) {
+        ptrace(PTRACE_SETFPREGS, pid, NULL, (void *)&st->fpregs);
+    }
+}
 
 #if !defined(__x86_64__)
 #error "injector.c must be built as x86_64 Linux (supports injecting both 64-bit and 32-bit targets)"
@@ -794,12 +832,12 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    struct user_fpregs_struct saved_fpregs;
-    int have_fpregs = (ptrace(PTRACE_GETFPREGS, pid, NULL, &saved_fpregs) == 0);
+    SavedFpState saved_fp;
+    save_fp_state(pid, &saved_fp);
 
     size_t path_len = strlen(so_path) + 1;
     if (path_len > 4096) {
-        if (have_fpregs) ptrace(PTRACE_SETFPREGS, pid, NULL, &saved_fpregs);
+        restore_fp_state(pid, &saved_fp);
         ptrace(PTRACE_SETREGS, pid, NULL, &saved_regs);
         ptrace(PTRACE_DETACH, pid, NULL, NULL);
         json_err("so_path too long");
@@ -815,7 +853,7 @@ int main(int argc, char **argv) {
                        MAP_PRIVATE | MAP_ANONYMOUS, (unsigned long)-1, 0,
                        &remote_buf) != 0 ||
         remote_buf == 0 || is_syscall_error(is_32, remote_buf)) {
-        if (have_fpregs) ptrace(PTRACE_SETFPREGS, pid, NULL, &saved_fpregs);
+        restore_fp_state(pid, &saved_fp);
         ptrace(PTRACE_SETREGS, pid, NULL, &saved_regs);
         ptrace(PTRACE_DETACH, pid, NULL, NULL);
         json_err("remote mmap failed");
@@ -826,7 +864,7 @@ int main(int argc, char **argv) {
         unsigned long dummy = 0;
         remote_syscall(pid, &saved_regs, is_32, gadget_addr, sys_munmap_nr,
                        remote_buf, 4096, 0, 0, 0, 0, &dummy);
-        if (have_fpregs) ptrace(PTRACE_SETFPREGS, pid, NULL, &saved_fpregs);
+        restore_fp_state(pid, &saved_fp);
         ptrace(PTRACE_SETREGS, pid, NULL, &saved_regs);
         ptrace(PTRACE_DETACH, pid, NULL, NULL);
         json_err("failed to write so_path into target memory");
@@ -841,9 +879,7 @@ int main(int argc, char **argv) {
     remote_syscall(pid, &saved_regs, is_32, gadget_addr, sys_munmap_nr,
                    remote_buf, 4096, 0, 0, 0, 0, &dummy);
 
-    if (have_fpregs) {
-        ptrace(PTRACE_SETFPREGS, pid, NULL, &saved_fpregs);
-    }
+    restore_fp_state(pid, &saved_fp);
     ptrace(PTRACE_SETREGS, pid, NULL, &saved_regs);
     ptrace(PTRACE_DETACH, pid, NULL, NULL);
 

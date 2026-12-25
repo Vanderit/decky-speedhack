@@ -178,12 +178,12 @@ LAUNCHER_PENALTY_RE = re.compile(
 ANTICHEAT_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("EasyAntiCheat", ("easyanticheat", "eac_launcher", "start_protected_game")),
     ("BattlEye", ("battleye", "beclient", "beservice")),
-    ("Vanguard", ("vanguard", "vgk.sys", "vgc.exe")),
-    ("Ricochet", ("ricochet", "randgrid")),
+    ("Vanguard", ("vgk.sys", "vgc.exe", "vgtray.exe")),
+    ("Ricochet", ("randgrid.sys", "ricochet_anticheat")),
     ("nProtect GameGuard", ("gameguard", "nprotect", "gamemon.des")),
     ("XIGNCODE", ("xigncode", "x3.xem", "xxd-0.xem")),
     ("HoYoverse Anti-Cheat", ("mhyprot", "hoyokprotect")),
-    ("ACE Anti-Cheat", ("ace-base", "sguard")),
+    ("ACE Anti-Cheat", ("ace-base", "sguard64", "sguardsvc")),
 )
 
 
@@ -203,10 +203,16 @@ def _detect_anticheat(pid: int, sibling_cmds: Optional[List[str]] = None) -> str
     hit = _match_anticheat_text(cmdline)
     if hit:
         return hit
-    maps = _read_text(f"/proc/{pid}/maps", 262144)
-    hit = _match_anticheat_text(maps)
-    if hit:
-        return hit
+    try:
+        with open(f"/proc/{pid}/maps", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "/" not in line and "\\" not in line:
+                    continue
+                hit = _match_anticheat_text(line)
+                if hit:
+                    return hit
+    except OSError:
+        pass
     if sibling_cmds:
         for sc in sibling_cmds:
             hit = _match_anticheat_text(sc)
@@ -1009,22 +1015,23 @@ class Plugin:
         return list(self.speed_stops)
 
     async def set_speed_stops(self, stops: List[float]) -> Dict[str, Any]:
-        cleaned = _sanitize_stops(stops)
-        self.speed_stops = cleaned
-        self._save_setting("speed_stops", cleaned)
+        async with self._op_lock:
+            cleaned = _sanitize_stops(stops)
+            self.speed_stops = cleaned
+            self._save_setting("speed_stops", cleaned)
 
-        # Keep current multiplier aligned with the updated stops list
-        if self.multiplier not in cleaned:
-            new_mult = _nearest_stop(self.multiplier, cleaned) if self.enabled else 1.0
-            self.multiplier = new_mult
-            cur_key = self._sync_selected_instance()
-            if cur_key is not None:
-                self._pid_speeds[cur_key] = new_mult
-                if self.attached_pid == cur_key[0]:
-                    self._write_shm(cur_key[0], self.enabled, new_mult, self.scale_realtime)
+            # Keep current multiplier aligned with the updated stops list
+            if self.multiplier not in cleaned:
+                new_mult = _nearest_stop(self.multiplier, cleaned) if self.enabled else 1.0
+                self.multiplier = new_mult
+                cur_key = await asyncio.to_thread(self._sync_selected_instance)
+                if cur_key is not None:
+                    self._pid_speeds[cur_key] = new_mult
+                    if self.attached_pid == cur_key[0] and self.attached_key == cur_key:
+                        self._write_shm(cur_key[0], self.enabled, new_mult, self.scale_realtime)
 
-        status = await asyncio.to_thread(self._build_status_sync)
-        return {"speed_stops": list(self.speed_stops), "status": status}
+            status = await asyncio.to_thread(self._build_status_sync)
+            return {"speed_stops": list(self.speed_stops), "status": status}
 
     async def select_process(self, pid: int) -> Dict[str, Any]:
         async with self._op_lock:
@@ -1101,7 +1108,6 @@ class Plugin:
             already_loaded = await asyncio.to_thread(_is_lib_loaded, pid)
 
             if not self.enabled and not already_loaded:
-                self._write_shm(pid, False, self.multiplier, self.scale_realtime)
                 self.attached_pid = None
                 self.attached_key = None
                 self.last_error = ""
@@ -1145,15 +1151,19 @@ class Plugin:
             return {"ok": True, **st}
 
     async def set_speed(self, multiplier: float) -> Dict[str, Any]:
-        mult = _clamp_mult(multiplier)
-        self.multiplier = mult
-        cur_key = await asyncio.to_thread(self._sync_selected_instance)
-        if cur_key is not None:
-            self._pid_speeds[cur_key] = mult
-            target = self.attached_pid if self.attached_key == cur_key else cur_key[0]
-            if target and await asyncio.to_thread(_pid_alive, target):
-                self._write_shm(target, self.enabled, self.multiplier, self.scale_realtime)
-        return await asyncio.to_thread(self._build_status_sync)
+        async with self._op_lock:
+            mult = _clamp_mult(multiplier)
+            self.multiplier = mult
+            cur_key = await asyncio.to_thread(self._sync_selected_instance)
+            if cur_key is not None:
+                self._pid_speeds[cur_key] = mult
+                if (
+                    self.attached_pid == cur_key[0]
+                    and self.attached_key == cur_key
+                    and await asyncio.to_thread(_pid_alive, cur_key[0])
+                ):
+                    self._write_shm(cur_key[0], self.enabled, self.multiplier, self.scale_realtime)
+            return await asyncio.to_thread(self._build_status_sync)
 
     async def reset_speed(self) -> Dict[str, Any]:
         return await self.set_speed(1.0)
@@ -1172,20 +1182,30 @@ class Plugin:
         return await self.attach_and_set(target, bool(enabled), None, self.scale_realtime)
 
     async def set_scale_realtime(self, scale_realtime: bool) -> Dict[str, Any]:
-        self.scale_realtime = bool(scale_realtime)
-        self._save_setting("scale_realtime", self.scale_realtime)
-        cur_key = await asyncio.to_thread(self._sync_selected_instance)
-        if cur_key is not None:
-            self._write_shm(cur_key[0], self.enabled, self.multiplier, self.scale_realtime)
-        return await asyncio.to_thread(self._build_status_sync)
+        async with self._op_lock:
+            self.scale_realtime = bool(scale_realtime)
+            self._save_setting("scale_realtime", self.scale_realtime)
+            cur_key = await asyncio.to_thread(self._sync_selected_instance)
+            if (
+                cur_key is not None
+                and self.attached_pid == cur_key[0]
+                and self.attached_key == cur_key
+            ):
+                self._write_shm(cur_key[0], self.enabled, self.multiplier, self.scale_realtime)
+            return await asyncio.to_thread(self._build_status_sync)
 
     async def set_proton_pe_hooks(self, enabled: bool) -> Dict[str, Any]:
-        self.proton_pe_hooks = bool(enabled)
-        self._save_setting("proton_pe_hooks", self.proton_pe_hooks)
-        cur_key = await asyncio.to_thread(self._sync_selected_instance)
-        if cur_key is not None:
-            self._write_shm(cur_key[0], self.enabled, self.multiplier, self.scale_realtime)
-        return await asyncio.to_thread(self._build_status_sync)
+        async with self._op_lock:
+            self.proton_pe_hooks = bool(enabled)
+            self._save_setting("proton_pe_hooks", self.proton_pe_hooks)
+            cur_key = await asyncio.to_thread(self._sync_selected_instance)
+            if (
+                cur_key is not None
+                and self.attached_pid == cur_key[0]
+                and self.attached_key == cur_key
+            ):
+                self._write_shm(cur_key[0], self.enabled, self.multiplier, self.scale_realtime)
+            return await asyncio.to_thread(self._build_status_sync)
 
     async def set_allow_anticheat(self, enabled: bool) -> Dict[str, Any]:
         self.allow_anticheat = bool(enabled)
