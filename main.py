@@ -20,16 +20,19 @@ try:
 except ImportError:
     SettingsManager = None  # type: ignore[assignment,misc]
 
-SH_MAGIC = 0x44534833
-SH_VERSION = 3
+SH_MAGIC = 0x44534834
+SH_VERSION = 4
 SH_SCALE_ONE = 65536      # 1 << 16 (power-of-two fixed point)
 SH_MIN_MULT_FP = 3277     # ~0.05x
 SH_MAX_MULT_FP = 3276800  # 50.0x
 SH_MIN_MULT = 0.05
 SH_MAX_MULT = 50.0
 
+SH_CFG_PROTON_PE = 0x01
+
 SH_FLAG_IS_WINE = 0x01
 SH_FLAG_IS_32BIT = 0x02
+SH_FLAG_PE_MODE = 0x04
 
 SH_CFG_FMT = "<7I"        # 28 bytes (Python -> C)
 SH_FULL_FMT = "<16I"      # 64 bytes (full struct)
@@ -171,6 +174,45 @@ LAUNCHER_PENALTY_RE = re.compile(
     r"battleye|bootstrap|helper|cef|webhelper|overlay|unins|dxsetup|config)",
     re.IGNORECASE,
 )
+
+ANTICHEAT_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("EasyAntiCheat", ("easyanticheat", "eac_launcher", "start_protected_game")),
+    ("BattlEye", ("battleye", "beclient", "beservice")),
+    ("Vanguard", ("vanguard", "vgk.sys", "vgc.exe")),
+    ("Ricochet", ("ricochet", "randgrid")),
+    ("nProtect GameGuard", ("gameguard", "nprotect", "gamemon.des")),
+    ("XIGNCODE", ("xigncode", "x3.xem", "xxd-0.xem")),
+    ("HoYoverse Anti-Cheat", ("mhyprot", "hoyokprotect")),
+    ("ACE Anti-Cheat", ("ace-base", "sguard")),
+)
+
+
+def _match_anticheat_text(text: str) -> str:
+    if not text:
+        return ""
+    low = text.lower()
+    for label, needles in ANTICHEAT_PATTERNS:
+        for needle in needles:
+            if needle in low:
+                return label
+    return ""
+
+
+def _detect_anticheat(pid: int, sibling_cmds: Optional[List[str]] = None) -> str:
+    cmdline = " ".join(_read_cmdline(pid))
+    hit = _match_anticheat_text(cmdline)
+    if hit:
+        return hit
+    maps = _read_text(f"/proc/{pid}/maps", 262144)
+    hit = _match_anticheat_text(maps)
+    if hit:
+        return hit
+    if sibling_cmds:
+        for sc in sibling_cmds:
+            hit = _match_anticheat_text(sc)
+            if hit:
+                return hit
+    return ""
 
 
 def _clamp_mult(val: float) -> float:
@@ -449,6 +491,8 @@ class Plugin:
         self.enabled: bool = False
         self.multiplier: float = 1.0
         self.scale_realtime: bool = False
+        self.proton_pe_hooks: bool = True
+        self.allow_anticheat: bool = False
         self.speed_stops: List[float] = list(DEFAULT_SPEED_STOPS)
         self.seq: int = 0
         self.last_error: str = ""
@@ -458,6 +502,7 @@ class Plugin:
         self._pid_speeds: Dict[Tuple[int, int], float] = {}
         self._arch_cache: Dict[Tuple[int, int], str] = {}
         self._gpu_true_keys: Set[Tuple[int, int]] = set()
+        self._anticheat_cache: Dict[Tuple[int, int], str] = {}
         self._last_processes: List[Dict[str, Any]] = []
         self._op_lock: asyncio.Lock = asyncio.Lock()
         self.settings: Any = None
@@ -522,18 +567,25 @@ class Plugin:
         return has_gpu
 
     def _prune_caches(self) -> None:
-        all_keys: Set[Tuple[int, int]] = set(self._pid_speeds.keys()) | set(self._arch_cache.keys()) | self._gpu_true_keys
+        all_keys: Set[Tuple[int, int]] = (
+            set(self._pid_speeds.keys())
+            | set(self._arch_cache.keys())
+            | self._gpu_true_keys
+            | set(self._anticheat_cache.keys())
+        )
         for k in all_keys:
             if _proc_key(k[0]) != k:
                 self._pid_speeds.pop(k, None)
                 self._arch_cache.pop(k, None)
                 self._gpu_true_keys.discard(k)
+                self._anticheat_cache.pop(k, None)
 
     def _write_shm(self, pid: int, enabled: bool, multiplier: float, scale_realtime: bool) -> bool:
         path = _shm_host_path(pid)
         mult_fp = _mult_to_fp(multiplier)
         self.seq = (self.seq + 1) & 0xFFFFFFFF
 
+        cfg_flags = SH_CFG_PROTON_PE if self.proton_pe_hooks else 0
         cfg_bytes = struct.pack(
             SH_CFG_FMT,
             SH_MAGIC,
@@ -542,7 +594,7 @@ class Plugin:
             1 if scale_realtime else 0,
             mult_fp,
             self.seq,
-            0,
+            cfg_flags,
         )
 
         fd = -1
@@ -580,8 +632,8 @@ class Plugin:
             if len(data) != SH_SIZE:
                 return {}
             fields = struct.unpack(SH_FULL_FMT, data)
-            magic, ver, enabled, scale_rt, mult_fp, seq, _cfg_res = fields[:7]
-            hl, hw, active, hb, flags = fields[7:12]
+            magic, ver, enabled, scale_rt, mult_fp, seq, _cfg_flags = fields[:7]
+            hl, hw, active, hb, flags, hooks_pe = fields[7:13]
             if magic != SH_MAGIC or ver != SH_VERSION:
                 return {}
             return {
@@ -591,10 +643,12 @@ class Plugin:
                 "seq": seq,
                 "hooks_linux": hl,
                 "hooks_wine": hw,
+                "hooks_pe": hooks_pe,
                 "active": bool(active),
                 "heartbeat": hb,
                 "is_wine": bool(flags & SH_FLAG_IS_WINE),
                 "is_32bit": bool(flags & SH_FLAG_IS_32BIT),
+                "pe_mode": bool(flags & SH_FLAG_PE_MODE),
             }
         except OSError:
             return {}
@@ -723,6 +777,7 @@ class Plugin:
         # Decide which pool of PIDs to inspect
         use_reaper_tree = bool(descendant_pids) and not show_all
         pool_pids: List[int] = list(descendant_pids) if use_reaper_tree else list(user_procs.keys())
+        sibling_cmds: List[str] = [user_procs[p]["cmd_str"] for p in descendant_pids if p in user_procs]
 
         active_app_id = app_id_str
         candidates: List[Dict[str, Any]] = []
@@ -804,6 +859,8 @@ class Plugin:
 
             runtime = _detect_runtime_type(cmdline, comm, env)
             arch = self._get_arch_cached(pkey)
+            ac_name = _detect_anticheat(pid, sibling_cmds if use_reaper_tree else None)
+            self._anticheat_cache[pkey] = ac_name
 
             candidates.append(
                 {
@@ -814,6 +871,7 @@ class Plugin:
                     "runtime": runtime,
                     "arch": arch,
                     "has_gpu": has_gpu,
+                    "anticheat": ac_name,
                     "app_id": proc_app_id,
                     "rss_mb": round(rss_kb / 1024.0, 1),
                     "score": score,
@@ -887,6 +945,7 @@ class Plugin:
             self.selected_arch = self._get_arch_cached(cur_key)
 
         arch_out = "32" if shm.get("is_32bit") else self.selected_arch
+        ac_name = self._anticheat_cache.get(cur_key, "") if cur_key else ""
 
         return {
             "selected_pid": self.selected_pid,
@@ -897,8 +956,13 @@ class Plugin:
             "enabled": self.enabled,
             "multiplier": round(self.multiplier, 2),
             "scale_realtime": self.scale_realtime,
+            "proton_pe_hooks": self.proton_pe_hooks,
+            "allow_anticheat": self.allow_anticheat,
             "hooks_linux": shm.get("hooks_linux", 0),
             "hooks_wine": shm.get("hooks_wine", 0),
+            "hooks_pe": shm.get("hooks_pe", 0),
+            "pe_mode": shm.get("pe_mode", False),
+            "anticheat": ac_name,
             "heartbeat": shm.get("heartbeat", 0),
             "is_wine": shm.get("is_wine", False),
             "last_error": self.last_error,
@@ -1045,6 +1109,19 @@ class Plugin:
                 return {"ok": True, **st}
 
             if not already_loaded:
+                ac_name = self._anticheat_cache.get(cur_key, "")
+                if not ac_name:
+                    ac_name = await asyncio.to_thread(_detect_anticheat, pid, None)
+                    self._anticheat_cache[cur_key] = ac_name
+                if ac_name and not self.allow_anticheat:
+                    self.enabled = False
+                    self.attached_pid = None
+                    self.attached_key = None
+                    self.last_error = f"Обнаружен античит ({ac_name}). Инжект заблокирован."
+                    decky.logger.warning(f"Blocked injection into PID {pid}: active anti-cheat {ac_name}")
+                    st = await asyncio.to_thread(self._build_status_sync)
+                    return {"ok": False, "error": self.last_error, **st}
+
                 inj = await self._run_injector(pid, arch)
                 if not inj.get("ok"):
                     self.enabled = False
@@ -1102,6 +1179,19 @@ class Plugin:
             self._write_shm(cur_key[0], self.enabled, self.multiplier, self.scale_realtime)
         return await asyncio.to_thread(self._build_status_sync)
 
+    async def set_proton_pe_hooks(self, enabled: bool) -> Dict[str, Any]:
+        self.proton_pe_hooks = bool(enabled)
+        self._save_setting("proton_pe_hooks", self.proton_pe_hooks)
+        cur_key = await asyncio.to_thread(self._sync_selected_instance)
+        if cur_key is not None:
+            self._write_shm(cur_key[0], self.enabled, self.multiplier, self.scale_realtime)
+        return await asyncio.to_thread(self._build_status_sync)
+
+    async def set_allow_anticheat(self, enabled: bool) -> Dict[str, Any]:
+        self.allow_anticheat = bool(enabled)
+        self._save_setting("allow_anticheat", self.allow_anticheat)
+        return await asyncio.to_thread(self._build_status_sync)
+
     async def get_status(self) -> Dict[str, Any]:
         return await asyncio.to_thread(self._build_status_sync)
 
@@ -1114,9 +1204,11 @@ class Plugin:
                 self.settings = SettingsManager(name="settings", settings_directory=settings_dir)
                 self.speed_stops = _sanitize_stops(self.settings.getSetting("speed_stops", DEFAULT_SPEED_STOPS))
                 self.scale_realtime = bool(self.settings.getSetting("scale_realtime", False))
+                self.proton_pe_hooks = bool(self.settings.getSetting("proton_pe_hooks", True))
+                self.allow_anticheat = bool(self.settings.getSetting("allow_anticheat", False))
             except Exception as e:
                 decky.logger.error(f"Failed to load settings: {e}")
-        decky.logger.info("Decky Speedhack backend initialized (32-bit + 64-bit)")
+        decky.logger.info("Decky Speedhack backend initialized (32-bit + 64-bit, PE IAT + anti-cheat guard)")
 
     async def _unload(self) -> None:
         decky.logger.info("Decky Speedhack unloading; resetting speed to 1.0x")

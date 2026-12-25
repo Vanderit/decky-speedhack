@@ -4,8 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SH_MAGIC       0x44534833u /* "DSH3" */
-#define SH_VERSION     3u
+#define SH_MAGIC       0x44534834u /* "DSH4" */
+#define SH_VERSION     4u
 
 /* Fixed-point power-of-two scale: 65536 (1 << 16) == 1.0x (zero division on hot path) */
 #define SH_SCALE_SHIFT 16u
@@ -13,9 +13,13 @@
 #define SH_MIN_MULT_FP 3277u                   /* ~0.05x */
 #define SH_MAX_MULT_FP 3276800u                /* 50.0x */
 
-/* Flags inside SpeedhackState.flags */
+/* Config flags inside SpeedhackState.cfg_flags (Python -> C) */
+#define SH_CFG_PROTON_PE 0x01u
+
+/* Telemetry flags inside SpeedhackState.flags (C -> Python) */
 #define SH_FLAG_IS_WINE  0x01u
 #define SH_FLAG_IS_32BIT 0x02u
+#define SH_FLAG_PE_MODE  0x04u
 
 /*
  * Shared memory layout mapped at /tmp/decky_speedhack_<pid>.shm
@@ -39,15 +43,16 @@ typedef struct __attribute__((aligned(8))) {
     uint32_t scale_realtime;   /* 0 = keep CLOCK_REALTIME unscaled, 1 = scale too */
     uint32_t mult_fp;          /* speed multiplier * SH_SCALE_ONE */
     uint32_t seq;              /* bumped by Python backend on every config write */
-    uint32_t cfg_reserved;
+    uint32_t cfg_flags;        /* SH_CFG_* */
 
     /* --- Telemetry (bytes 28..63, C -> Python) --- */
-    uint32_t hooks_linux;      /* count of patched GOT slots (clock_gettime/gettimeofday/time) */
-    uint32_t hooks_wine;       /* count of patched slots inside Wine/Proton modules */
+    uint32_t hooks_linux;      /* count of patched Linux ELF GOT slots */
+    uint32_t hooks_wine;       /* count of patched slots inside Wine/Proton ELF modules */
     uint32_t active;           /* set to 1 once libspeedhack constructor finishes */
     uint32_t heartbeat;        /* batched call counter (for diagnostics) */
     uint32_t flags;            /* SH_FLAG_* */
-    uint32_t reserved[4];
+    uint32_t hooks_pe;         /* count of patched Windows PE IAT slots */
+    uint32_t reserved[3];
 } SpeedhackState;
 
 _Static_assert(sizeof(SpeedhackState) == 64, "SpeedhackState must be 64 bytes");

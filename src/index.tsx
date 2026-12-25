@@ -31,6 +31,7 @@ interface ProcessInfo {
   runtime: "proton" | "linux";
   arch: "32" | "64";
   has_gpu: boolean;
+  anticheat?: string;
   app_id: string;
   rss_mb: number;
   score: number;
@@ -47,8 +48,13 @@ interface StatusResult {
   enabled: boolean;
   multiplier: number;
   scale_realtime: boolean;
+  proton_pe_hooks: boolean;
+  allow_anticheat: boolean;
   hooks_linux: number;
   hooks_wine: number;
+  hooks_pe: number;
+  pe_mode: boolean;
+  anticheat: string;
   heartbeat: number;
   is_wine: boolean;
   last_error: string;
@@ -83,6 +89,8 @@ const attachAndSet = callable<
 const setSpeed = callable<[multiplier: number], StatusResult>("set_speed");
 const resetSpeed = callable<[], StatusResult>("reset_speed");
 const setScaleRealtime = callable<[scale_realtime: boolean], StatusResult>("set_scale_realtime");
+const setProtonPeHooks = callable<[enabled: boolean], StatusResult>("set_proton_pe_hooks");
+const setAllowAnticheat = callable<[enabled: boolean], StatusResult>("set_allow_anticheat");
 const setSpeedStops = callable<[stops: number[]], SetStopsResult>("set_speed_stops");
 
 function isValidStatus(res: unknown): res is StatusResult {
@@ -469,6 +477,16 @@ function Content() {
     applyStatusSafe(res);
   };
 
+  const handleToggleProtonPe = async (nextVal: boolean) => {
+    const res = await setProtonPeHooks(nextVal);
+    applyStatusSafe(res);
+  };
+
+  const handleToggleAllowAc = async (nextVal: boolean) => {
+    const res = await setAllowAnticheat(nextVal);
+    applyStatusSafe(res);
+  };
+
   const handleToggleShowAll = (nextVal: boolean) => {
     setShowAllProcs(nextVal);
     void refreshAll(undefined, nextVal, false);
@@ -630,6 +648,20 @@ function Content() {
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <Marquee>{proc.name}</Marquee>
                       </div>
+                      {proc.anticheat ? (
+                        <span
+                          style={{
+                            fontSize: "10px",
+                            padding: "1px 5px",
+                            borderRadius: "4px",
+                            background: "rgba(255, 92, 92, 0.25)",
+                            color: "#ff8a8a",
+                            flexShrink: 0,
+                          }}
+                        >
+                          AC
+                        </span>
+                      ) : null}
                       {proc.has_gpu ? (
                         <span
                           style={{
@@ -761,10 +793,28 @@ function Content() {
         <PanelSection title="Дополнительно">
           <PanelSectionRow>
             <ToggleField
+              label="Proton PE-хуки (QPC / GetTickCount)"
+              description="Расширенная совместимость для Windows-игр под Proton (применяется при следующем подключении)"
+              checked={Boolean(status?.proton_pe_hooks ?? true)}
+              onChange={handleToggleProtonPe}
+            />
+          </PanelSectionRow>
+
+          <PanelSectionRow>
+            <ToggleField
               label="Масштабировать системное время"
               description="CLOCK_REALTIME / gettimeofday (оставьте выключенным для стабильности)"
               checked={Boolean(status?.scale_realtime)}
               onChange={handleToggleRealtime}
+            />
+          </PanelSectionRow>
+
+          <PanelSectionRow>
+            <ToggleField
+              label="Разрешить при обнаружении античита"
+              description="Опасно: отключает защитную блокировку античита"
+              checked={Boolean(status?.allow_anticheat)}
+              onChange={handleToggleAllowAc}
             />
           </PanelSectionRow>
 
@@ -902,9 +952,29 @@ function Content() {
           />
         </PanelSectionRow>
 
-        {/* Right-aligned Reset button */}
+        {/* Multiplayer warning (left) + Reset button (right) */}
         <PanelSectionRow>
-          <div style={{ display: "flex", justifyContent: "flex-end", width: "100%", paddingTop: "2px" }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "8px",
+              width: "100%",
+              paddingTop: "2px",
+            }}
+          >
+            <div
+              style={{
+                flex: 1,
+                fontSize: "10.5px",
+                lineHeight: "13px",
+                color: "#ff5c5c",
+                fontWeight: 600,
+              }}
+            >
+              Using speedhack in multiplayer WILL get you banned.
+            </div>
             <DialogButton
               disabled={Math.abs(multiplier - 1) < 0.001}
               onClick={() => void handleReset()}
@@ -912,6 +982,7 @@ function Content() {
                 width: "auto",
                 minWidth: "96px",
                 padding: "6px 18px",
+                flexShrink: 0,
               }}
             >
               Reset
@@ -927,11 +998,21 @@ function Content() {
             <div>{statusLine}</div>
             {selectedProc ? (
               <div>
-                {selectedProc.name} • {selectedProc.runtime === "proton" ? "Proton" : "Linux"}{" "}
+                {selectedProc.name} •{" "}
+                {status?.pe_mode
+                  ? "Proton PE"
+                  : selectedProc.runtime === "proton"
+                    ? "Proton"
+                    : "Linux"}{" "}
                 {status?.arch ?? selectedProc.arch}-bit • PID {selectedProc.pid}
               </div>
             ) : null}
-            {status?.attached && status.hooks_linux === 0 ? (
+            {status?.anticheat ? (
+              <div style={{ color: "#ff5c5c", opacity: 0.95, marginTop: "3px" }}>
+                Обнаружен античит: {status.anticheat}
+              </div>
+            ) : null}
+            {status?.attached && status.hooks_linux === 0 && status.hooks_pe === 0 ? (
               <div style={{ color: "#f5b041", opacity: 0.9, marginTop: "3px" }}>
                 Возможно, выбран вспомогательный процесс — попробуйте выбрать другой вверху.
               </div>

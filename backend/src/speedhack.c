@@ -26,16 +26,37 @@
 #define SH_R_GLOB_DAT  R_X86_64_GLOB_DAT
 #define SH_R_SYM(i)    ELF64_R_SYM(i)
 #define SH_R_TYPE(i)   ELF64_R_TYPE(i)
+#define PE_CALL        __attribute__((ms_abi))
+#define PE_EXPECTED_MACHINE   0x8664u /* IMAGE_FILE_MACHINE_AMD64 */
+#define PE_EXPECTED_OPT_MAGIC 0x020Bu /* PE32+ */
 #else
 #define SH_R_JUMP_SLOT R_386_JMP_SLOT
 #define SH_R_GLOB_DAT  R_386_GLOB_DAT
 #define SH_R_SYM(i)    ELF32_R_SYM(i)
 #define SH_R_TYPE(i)   ELF32_R_TYPE(i)
+#define PE_CALL        __attribute__((stdcall))
+#define PE_EXPECTED_MACHINE   0x014Cu /* IMAGE_FILE_MACHINE_I386 */
+#define PE_EXPECTED_OPT_MAGIC 0x010Bu /* PE32 */
 #endif
 
 typedef int (*clock_gettime_fn)(clockid_t clk_id, struct timespec *tp);
 typedef int (*gettimeofday_fn)(struct timeval *tv, void *tz);
 typedef time_t (*time_fn)(time_t *tloc);
+
+#if defined(__i386__)
+typedef struct {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+} sh_timespec64;
+_Static_assert(sizeof(sh_timespec64) == 16, "sh_timespec64 must be 16 bytes");
+typedef int (*clock_gettime64_fn)(clockid_t clk_id, sh_timespec64 *tp);
+#endif
+
+/* Windows PE API function pointer types (matching Windows ABI) */
+typedef int      (PE_CALL *pe_qpc_fn)(int64_t *counter);
+typedef uint32_t (PE_CALL *pe_gtc_fn)(void);
+typedef uint64_t (PE_CALL *pe_gtc64_fn)(void);
+typedef uint32_t (PE_CALL *pe_tgt_fn)(void);
 
 /*
  * Cache-line aligned TimeAnchor using a 32-bit-atomic Seqlock.
@@ -55,19 +76,31 @@ typedef struct __attribute__((aligned(64))) {
     uint32_t base_scaled_hi;
 } TimeAnchor;
 
-#define MAX_CLOCK_SLOTS 16
-#define SH_SKEW_CLAMP_NS 1000000000ULL /* 1s tolerance for cross-thread scheduling skew */
+#define MAX_CLOCK_SLOTS   16
+#define SH_SKEW_CLAMP_NS  1000000000ULL /* 1s tolerance for ns clocks */
+#define SH_SKEW_CLAMP_QPC 10000000ULL   /* ~1s tolerance at 10 MHz QPC */
+#define SH_SKEW_CLAMP_MS  1000ULL       /* 1s tolerance for ms clocks */
 
-static clock_gettime_fn g_real_clock_gettime = NULL;
-static gettimeofday_fn  g_real_gettimeofday  = NULL;
-static time_fn          g_real_time          = NULL;
+static clock_gettime_fn   g_real_clock_gettime   = NULL;
+#if defined(__i386__)
+static clock_gettime64_fn g_real_clock_gettime64 = NULL;
+#endif
+static gettimeofday_fn    g_real_gettimeofday    = NULL;
+static time_fn            g_real_time            = NULL;
 
-static SpeedhackState  *g_state              = NULL;
-static uintptr_t        g_self_base          = 0;
-static long             g_page_size          = 4096;
-static uint32_t         g_hooks_linux        = 0;
-static uint32_t         g_hooks_wine         = 0;
-static uint32_t         g_is_wine            = 0;
+static pe_qpc_fn          g_real_pe_qpc          = NULL;
+static pe_gtc_fn          g_real_pe_gtc          = NULL;
+static pe_gtc64_fn        g_real_pe_gtc64        = NULL;
+static pe_tgt_fn          g_real_pe_tgt          = NULL;
+
+static SpeedhackState    *g_state                = NULL;
+static uintptr_t          g_self_base            = 0;
+static long               g_page_size            = 4096;
+static uint32_t           g_hooks_linux          = 0;
+static uint32_t           g_hooks_wine           = 0;
+static uint32_t           g_hooks_pe             = 0;
+static uint32_t           g_is_wine              = 0;
+static int                g_skip_wine_elf        = 0;
 
 /* Single TLS slot combines recursion guard and batched call counter */
 static _Thread_local struct {
@@ -78,6 +111,11 @@ static _Thread_local struct {
 static TimeAnchor g_clock_anchors[MAX_CLOCK_SLOTS];
 static TimeAnchor g_gtod_anchor;
 static TimeAnchor g_time_anchor;
+
+static TimeAnchor g_pe_qpc_anchor;
+static TimeAnchor g_pe_gtc_anchor;
+static TimeAnchor g_pe_gtc64_anchor;
+static TimeAnchor g_pe_tgt_anchor;
 
 static inline void anchor_lock(TimeAnchor *a) {
     while (__atomic_test_and_set(&a->write_lock, __ATOMIC_ACQUIRE)) {
@@ -156,10 +194,10 @@ static inline uint32_t get_effective_mult_fp(int is_realtime) {
     return m;
 }
 
-static uint64_t scale_ns(TimeAnchor *anchor, uint64_t real_ns, uint32_t mult_fp) {
+static uint64_t scale_u64(TimeAnchor *anchor, uint64_t real_val, uint32_t mult_fp, uint64_t skew_clamp) {
     /* Ultra-fast lock-free bypass until speedhack is first activated on this clock */
     if (!__atomic_load_n(&anchor->ever_scaled, __ATOMIC_RELAXED) && mult_fp == SH_SCALE_ONE) {
-        return real_ns;
+        return real_val;
     }
 
     /* Lock-free Seqlock reader fast path (zero atomic writes in steady state) */
@@ -182,10 +220,10 @@ static uint64_t scale_ns(TimeAnchor *anchor, uint64_t real_ns, uint32_t mult_fp)
         }
 
         if (init && mult_fp == lm) {
-            if (real_ns >= br) {
-                return bs + mul_scale_u64(real_ns - br, lm);
+            if (real_val >= br) {
+                return bs + mul_scale_u64(real_val - br, lm);
             }
-            if (br - real_ns < SH_SKEW_CLAMP_NS) {
+            if (br - real_val < skew_clamp) {
                 /* Small cross-thread skew: clamp monotonically without mutating anchor */
                 return bs;
             }
@@ -193,7 +231,7 @@ static uint64_t scale_ns(TimeAnchor *anchor, uint64_t real_ns, uint32_t mult_fp)
         break;
     }
 
-    /* Writer slow path: initialize, change multiplier, or handle >= 1s backwards clock step */
+    /* Writer slow path: initialize, change multiplier, or handle large backwards step */
     anchor_lock(anchor);
 
     uint8_t  init = __atomic_load_n(&anchor->initialized, __ATOMIC_RELAXED);
@@ -202,12 +240,12 @@ static uint64_t scale_ns(TimeAnchor *anchor, uint64_t real_ns, uint32_t mult_fp)
     uint64_t bs   = load_u64_pair(&anchor->base_scaled_lo, &anchor->base_scaled_hi);
 
     if (init && mult_fp == lm) {
-        if (real_ns >= br) {
-            uint64_t out = bs + mul_scale_u64(real_ns - br, lm);
+        if (real_val >= br) {
+            uint64_t out = bs + mul_scale_u64(real_val - br, lm);
             anchor_unlock(anchor);
             return out;
         }
-        if (br - real_ns < SH_SKEW_CLAMP_NS) {
+        if (br - real_val < skew_clamp) {
             anchor_unlock(anchor);
             return bs;
         }
@@ -220,21 +258,20 @@ static uint64_t scale_ns(TimeAnchor *anchor, uint64_t real_ns, uint32_t mult_fp)
     uint64_t new_br;
     uint64_t new_bs;
     if (!init) {
-        new_br = real_ns;
-        new_bs = real_ns;
-    } else if (real_ns < br) {
-        if (br - real_ns < SH_SKEW_CLAMP_NS) {
-            /* Keep anchor at br/bs on minor scheduling skew while updating multiplier */
+        new_br = real_val;
+        new_bs = real_val;
+    } else if (real_val < br) {
+        if (br - real_val < skew_clamp) {
             new_br = br;
             new_bs = bs;
         } else {
-            /* External backwards jump >= 1s (e.g. NTP step): re-anchor monotonically */
-            new_br = real_ns;
+            /* External backwards jump / wraparound: re-anchor monotonically */
+            new_br = real_val;
             new_bs = bs;
         }
     } else {
-        new_bs = bs + mul_scale_u64(real_ns - br, lm);
-        new_br = real_ns;
+        new_bs = bs + mul_scale_u64(real_val - br, lm);
+        new_br = real_val;
     }
 
     if (mult_fp != SH_SCALE_ONE) {
@@ -260,7 +297,7 @@ static inline void bump_heartbeat(void) {
     }
 }
 
-/* --- Hooked functions --- */
+/* --- Linux ELF hooked functions --- */
 
 static int hook_clock_gettime(clockid_t clk_id, struct timespec *tp) {
     if (!tp || g_tls.in_hook) {
@@ -287,7 +324,7 @@ static int hook_clock_gettime(clockid_t clk_id, struct timespec *tp) {
             if (slot >= 0 && slot < MAX_CLOCK_SLOTS) {
                 uint32_t mult_fp = get_effective_mult_fp(is_realtime);
                 uint64_t real_ns = ts_to_ns(tp);
-                uint64_t scaled_ns = scale_ns(&g_clock_anchors[slot], real_ns, mult_fp);
+                uint64_t scaled_ns = scale_u64(&g_clock_anchors[slot], real_ns, mult_fp, SH_SKEW_CLAMP_NS);
                 ns_to_ts(scaled_ns, tp);
                 bump_heartbeat();
             }
@@ -296,6 +333,48 @@ static int hook_clock_gettime(clockid_t clk_id, struct timespec *tp) {
     g_tls.in_hook = 0;
     return rc;
 }
+
+#if defined(__i386__)
+static int hook_clock_gettime64(clockid_t clk_id, sh_timespec64 *tp) {
+    if (!g_real_clock_gettime64) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (!tp || g_tls.in_hook) {
+        return g_real_clock_gettime64(clk_id, tp);
+    }
+    g_tls.in_hook = 1;
+    int rc = g_real_clock_gettime64(clk_id, tp);
+    if (rc == 0 && tp->tv_sec >= 0 && tp->tv_nsec >= 0 && tp->tv_nsec < 1000000000LL) {
+        int should_scale = 0;
+        int is_realtime = 0;
+        if (clk_id == CLOCK_MONOTONIC ||
+            clk_id == CLOCK_MONOTONIC_RAW ||
+            clk_id == CLOCK_MONOTONIC_COARSE ||
+            clk_id == CLOCK_BOOTTIME) {
+            should_scale = 1;
+        } else if (clk_id == CLOCK_REALTIME ||
+                   clk_id == CLOCK_REALTIME_COARSE) {
+            should_scale = 1;
+            is_realtime = 1;
+        }
+
+        if (should_scale) {
+            int slot = (int)clk_id;
+            if (slot >= 0 && slot < MAX_CLOCK_SLOTS) {
+                uint32_t mult_fp = get_effective_mult_fp(is_realtime);
+                uint64_t real_ns = (uint64_t)tp->tv_sec * 1000000000ULL + (uint64_t)tp->tv_nsec;
+                uint64_t scaled_ns = scale_u64(&g_clock_anchors[slot], real_ns, mult_fp, SH_SKEW_CLAMP_NS);
+                tp->tv_sec  = (int64_t)(scaled_ns / 1000000000ULL);
+                tp->tv_nsec = (int64_t)(scaled_ns % 1000000000ULL);
+                bump_heartbeat();
+            }
+        }
+    }
+    g_tls.in_hook = 0;
+    return rc;
+}
+#endif
 
 static int hook_gettimeofday(struct timeval *tv, void *tz) {
     if (!g_real_gettimeofday) {
@@ -309,7 +388,7 @@ static int hook_gettimeofday(struct timeval *tv, void *tz) {
     if (rc == 0 && tv->tv_sec >= 0 && tv->tv_usec >= 0 && tv->tv_usec < 1000000L) {
         uint32_t mult_fp = get_effective_mult_fp(1);
         uint64_t real_ns = (uint64_t)tv->tv_sec * 1000000000ULL + (uint64_t)tv->tv_usec * 1000ULL;
-        uint64_t scaled_ns = scale_ns(&g_gtod_anchor, real_ns, mult_fp);
+        uint64_t scaled_ns = scale_u64(&g_gtod_anchor, real_ns, mult_fp, SH_SKEW_CLAMP_NS);
         tv->tv_sec  = (time_t)(scaled_ns / 1000000000ULL);
         tv->tv_usec = (suseconds_t)((scaled_ns % 1000000000ULL) / 1000ULL);
         bump_heartbeat();
@@ -331,7 +410,7 @@ static time_t hook_time(time_t *tloc) {
     if (real_t >= 0) {
         uint32_t mult_fp = get_effective_mult_fp(1);
         uint64_t real_ns = (uint64_t)real_t * 1000000000ULL;
-        uint64_t scaled_ns = scale_ns(&g_time_anchor, real_ns, mult_fp);
+        uint64_t scaled_ns = scale_u64(&g_time_anchor, real_ns, mult_fp, SH_SKEW_CLAMP_NS);
         out_t = (time_t)(scaled_ns / 1000000000ULL);
         if (tloc) {
             *tloc = out_t;
@@ -344,7 +423,441 @@ static time_t hook_time(time_t *tloc) {
     return out_t;
 }
 
-/* --- GOT/PLT patching across loaded ELF modules --- */
+/* --- Windows PE (Proton/Wine) hooked functions --- */
+
+static int PE_CALL hook_pe_qpc(int64_t *counter) {
+    pe_qpc_fn real_fn = __atomic_load_n(&g_real_pe_qpc, __ATOMIC_ACQUIRE);
+    if (!real_fn) {
+        return 0;
+    }
+    if (!counter || g_tls.in_hook) {
+        return real_fn(counter);
+    }
+    g_tls.in_hook = 1;
+    int ok = real_fn(counter);
+    if (ok && *counter >= 0) {
+        uint32_t mult_fp = get_effective_mult_fp(0);
+        uint64_t scaled = scale_u64(&g_pe_qpc_anchor, (uint64_t)*counter, mult_fp, SH_SKEW_CLAMP_QPC);
+        *counter = (int64_t)scaled;
+        bump_heartbeat();
+    }
+    g_tls.in_hook = 0;
+    return ok;
+}
+
+static uint32_t PE_CALL hook_pe_gtc(void) {
+    pe_gtc_fn real_fn = __atomic_load_n(&g_real_pe_gtc, __ATOMIC_ACQUIRE);
+    if (!real_fn) {
+        return 0u;
+    }
+    if (g_tls.in_hook) {
+        return real_fn();
+    }
+    g_tls.in_hook = 1;
+    uint32_t raw = real_fn();
+    uint32_t mult_fp = get_effective_mult_fp(0);
+    uint64_t scaled = scale_u64(&g_pe_gtc_anchor, (uint64_t)raw, mult_fp, SH_SKEW_CLAMP_MS);
+    bump_heartbeat();
+    g_tls.in_hook = 0;
+    return (uint32_t)scaled;
+}
+
+static uint64_t PE_CALL hook_pe_gtc64(void) {
+    pe_gtc64_fn real_fn = __atomic_load_n(&g_real_pe_gtc64, __ATOMIC_ACQUIRE);
+    if (!real_fn) {
+        return 0ULL;
+    }
+    if (g_tls.in_hook) {
+        return real_fn();
+    }
+    g_tls.in_hook = 1;
+    uint64_t raw = real_fn();
+    uint32_t mult_fp = get_effective_mult_fp(0);
+    uint64_t scaled = scale_u64(&g_pe_gtc64_anchor, raw, mult_fp, SH_SKEW_CLAMP_MS);
+    bump_heartbeat();
+    g_tls.in_hook = 0;
+    return scaled;
+}
+
+static uint32_t PE_CALL hook_pe_tgt(void) {
+    pe_tgt_fn real_fn = __atomic_load_n(&g_real_pe_tgt, __ATOMIC_ACQUIRE);
+    if (!real_fn) {
+        return 0u;
+    }
+    if (g_tls.in_hook) {
+        return real_fn();
+    }
+    g_tls.in_hook = 1;
+    uint32_t raw = real_fn();
+    uint32_t mult_fp = get_effective_mult_fp(0);
+    uint64_t scaled = scale_u64(&g_pe_tgt_anchor, (uint64_t)raw, mult_fp, SH_SKEW_CLAMP_MS);
+    bump_heartbeat();
+    g_tls.in_hook = 0;
+    return (uint32_t)scaled;
+}
+
+/* --- ASCII case-insensitive helpers (locale-independent) --- */
+
+static inline char ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static int str_eq_ci(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (ascii_lower(*a) != ascii_lower(*b)) return 0;
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static int str_starts_with_ci(const char *s, const char *prefix) {
+    if (!s || !prefix) return 0;
+    while (*prefix) {
+        if (ascii_lower(*s) != ascii_lower(*prefix)) return 0;
+        s++;
+        prefix++;
+    }
+    return 1;
+}
+
+static int str_ends_with_ci(const char *s, const char *suffix) {
+    if (!s || !suffix) return 0;
+    size_t slen = strlen(s);
+    size_t xlen = strlen(suffix);
+    if (slen < xlen) return 0;
+    return str_eq_ci(s + slen - xlen, suffix);
+}
+
+static int str_contains_ci(const char *s, const char *needle) {
+    if (!s || !needle || !needle[0]) return 0;
+    size_t nlen = strlen(needle);
+    for (; *s; s++) {
+        size_t i = 0;
+        while (i < nlen && s[i] && ascii_lower(s[i]) == ascii_lower(needle[i])) {
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static const char *path_basename(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? (slash + 1) : path;
+}
+
+/* --- Shared memory slot patching --- */
+
+static int patch_got_slot(void **slot, void *replacement) {
+    if (!slot) {
+        return 0;
+    }
+    if (__atomic_load_n(slot, __ATOMIC_RELAXED) == replacement) {
+        return 0;
+    }
+    uintptr_t ps = (uintptr_t)g_page_size;
+    uintptr_t page = (uintptr_t)slot & ~(ps - 1u);
+
+    if (mprotect((void *)page, (size_t)ps, PROT_READ | PROT_WRITE) != 0) {
+        return 0;
+    }
+    __atomic_store_n(slot, replacement, __ATOMIC_RELEASE);
+    return 1;
+}
+
+/* --- Safe PE IAT patching (Proton / Wine) --- */
+
+typedef struct {
+    uintptr_t start;
+    uintptr_t end;
+} ProcMapRange;
+
+#define MAX_READABLE_RANGES 4096
+#define MAX_PE_CANDIDATES   256
+#define MAX_PE_DESCRIPTORS  512
+#define MAX_PE_THUNKS       4096
+
+static int is_mem_readable(const ProcMapRange *ranges, size_t n, uintptr_t addr, size_t len) {
+    if (addr == 0 || len == 0) return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (addr >= ranges[i].start && addr < ranges[i].end) {
+            if (len <= ranges[i].end - addr) {
+                return 1;
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static int is_mem_cstr_readable(const ProcMapRange *ranges, size_t n, uintptr_t addr, size_t max_len) {
+    for (size_t i = 0; i < n; i++) {
+        if (addr >= ranges[i].start && addr < ranges[i].end) {
+            size_t avail = ranges[i].end - addr;
+            size_t lim = (avail < max_len) ? avail : max_len;
+            const char *s = (const char *)addr;
+            if (memchr(s, '\0', lim) != NULL) {
+                return 1;
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static int is_wine_system_pe(const char *path) {
+    if (!path || !path[0]) return 1;
+    if (str_contains_ci(path, "/system32/") ||
+        str_contains_ci(path, "/syswow64/") ||
+        str_contains_ci(path, "/fakedlls/") ||
+        str_contains_ci(path, "/windows/") ||
+        str_contains_ci(path, "/wine/") ||
+        str_contains_ci(path, "proton")) {
+        return 1;
+    }
+    const char *base = path_basename(path);
+    static const char *const sys_dlls[] = {
+        "ntdll.dll", "kernel32.dll", "kernelbase.dll", "winmm.dll",
+        "user32.dll", "gdi32.dll", "advapi32.dll", "ucrtbase.dll",
+        "msvcrt.dll", "rpcrt4.dll", "sechost.dll", "ole32.dll",
+        "oleaut32.dll", "combase.dll", "ws2_32.dll", "win32u.dll",
+        "dxgi.dll", "steamclient.dll", "steamclient64.dll",
+        "gameoverlayrenderer.dll", "gameoverlayrenderer64.dll",
+    };
+    for (size_t i = 0; i < sizeof(sys_dlls) / sizeof(sys_dlls[0]); i++) {
+        if (str_eq_ci(base, sys_dlls[i])) return 1;
+    }
+    if (str_starts_with_ci(base, "d3d") ||
+        str_starts_with_ci(base, "vulkan") ||
+        str_starts_with_ci(base, "api-ms-win-")) {
+        return 1;
+    }
+    return 0;
+}
+
+static int is_target_pe_dll(const char *dll_name) {
+    return str_eq_ci(dll_name, "kernel32.dll") ||
+           str_eq_ci(dll_name, "kernelbase.dll") ||
+           str_eq_ci(dll_name, "winmm.dll") ||
+           str_eq_ci(dll_name, "ntdll.dll") ||
+           str_starts_with_ci(dll_name, "api-ms-win-core-profile-") ||
+           str_starts_with_ci(dll_name, "api-ms-win-core-sysinfo-");
+}
+
+static int patch_pe_iat_slot(const char *fn_name, void **iat_slot) {
+    void *hook_fn = NULL;
+    void *cur = __atomic_load_n(iat_slot, __ATOMIC_RELAXED);
+    if (!cur) return 0;
+
+    if (strcmp(fn_name, "QueryPerformanceCounter") == 0) {
+        hook_fn = (void *)hook_pe_qpc;
+        if (cur == hook_fn) return 0;
+        if (!__atomic_load_n(&g_real_pe_qpc, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_real_pe_qpc, (pe_qpc_fn)cur, __ATOMIC_RELEASE);
+        }
+    } else if (strcmp(fn_name, "GetTickCount") == 0) {
+        hook_fn = (void *)hook_pe_gtc;
+        if (cur == hook_fn) return 0;
+        if (!__atomic_load_n(&g_real_pe_gtc, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_real_pe_gtc, (pe_gtc_fn)cur, __ATOMIC_RELEASE);
+        }
+    } else if (strcmp(fn_name, "GetTickCount64") == 0) {
+        hook_fn = (void *)hook_pe_gtc64;
+        if (cur == hook_fn) return 0;
+        if (!__atomic_load_n(&g_real_pe_gtc64, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_real_pe_gtc64, (pe_gtc64_fn)cur, __ATOMIC_RELEASE);
+        }
+    } else if (strcmp(fn_name, "timeGetTime") == 0) {
+        hook_fn = (void *)hook_pe_tgt;
+        if (cur == hook_fn) return 0;
+        if (!__atomic_load_n(&g_real_pe_tgt, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_real_pe_tgt, (pe_tgt_fn)cur, __ATOMIC_RELEASE);
+        }
+    } else {
+        return 0;
+    }
+
+    return patch_got_slot(iat_slot, hook_fn);
+}
+
+static uint32_t patch_pe_image_at(uintptr_t base, const ProcMapRange *ranges, size_t n_ranges) {
+    if (!is_mem_readable(ranges, n_ranges, base, 64)) return 0;
+
+    uint16_t e_magic = 0;
+    uint32_t e_lfanew = 0;
+    memcpy(&e_magic, (const void *)base, sizeof(e_magic));
+    memcpy(&e_lfanew, (const void *)(base + 0x3C), sizeof(e_lfanew));
+    if (e_magic != 0x5A4Du || e_lfanew < 0x40u || e_lfanew > 0x4000u) {
+        return 0;
+    }
+
+    uintptr_t nt = base + e_lfanew;
+    if (!is_mem_readable(ranges, n_ranges, nt, 24 + 2)) return 0;
+
+    uint32_t pe_sig = 0;
+    uint16_t machine = 0;
+    uint16_t opt_size = 0;
+    uint16_t opt_magic = 0;
+    memcpy(&pe_sig, (const void *)nt, sizeof(pe_sig));
+    memcpy(&machine, (const void *)(nt + 4), sizeof(machine));
+    memcpy(&opt_size, (const void *)(nt + 20), sizeof(opt_size));
+    uintptr_t opt = nt + 24;
+    memcpy(&opt_magic, (const void *)opt, sizeof(opt_magic));
+
+    /* Strict bitness match — skips WoW64 PE32 inside 64-bit Wine automatically */
+    if (pe_sig != 0x00004550u || machine != PE_EXPECTED_MACHINE || opt_magic != PE_EXPECTED_OPT_MAGIC) {
+        return 0;
+    }
+
+#if defined(__x86_64__)
+    const size_t min_opt_size = 128; /* through DataDirectory[1] (Import) */
+    const size_t size_of_image_off = 56;
+    const size_t num_rva_off = 108;
+    const size_t import_dir_off = 112 + 8; /* DataDirectory[1] */
+#else
+    const size_t min_opt_size = 112;
+    const size_t size_of_image_off = 56;
+    const size_t num_rva_off = 92;
+    const size_t import_dir_off = 96 + 8;  /* DataDirectory[1] */
+#endif
+    if (opt_size < min_opt_size || !is_mem_readable(ranges, n_ranges, opt, min_opt_size)) {
+        return 0;
+    }
+
+    uint32_t size_of_image = 0;
+    uint32_t num_rva = 0;
+    uint32_t imp_rva = 0;
+    uint32_t imp_size = 0;
+    memcpy(&size_of_image, (const void *)(opt + size_of_image_off), sizeof(size_of_image));
+    memcpy(&num_rva, (const void *)(opt + num_rva_off), sizeof(num_rva));
+    memcpy(&imp_rva, (const void *)(opt + import_dir_off), sizeof(imp_rva));
+    memcpy(&imp_size, (const void *)(opt + import_dir_off + 4), sizeof(imp_size));
+
+    if (size_of_image < 0x1000u || num_rva <= 1u || imp_rva == 0u || imp_size < 20u) {
+        return 0;
+    }
+    if (imp_rva >= size_of_image || imp_size > size_of_image - imp_rva) {
+        return 0;
+    }
+
+    uint32_t patched = 0;
+    for (uint32_t d = 0; d < MAX_PE_DESCRIPTORS; d++) {
+        uintptr_t desc_off = (uintptr_t)imp_rva + (uintptr_t)d * 20u;
+        if (desc_off + 20u > size_of_image) break;
+        uintptr_t desc = base + desc_off;
+        if (!is_mem_readable(ranges, n_ranges, desc, 20u)) break;
+
+        uint32_t orig_first_thunk = 0;
+        uint32_t name_rva = 0;
+        uint32_t first_thunk = 0;
+        memcpy(&orig_first_thunk, (const void *)(desc + 0), 4);
+        memcpy(&name_rva, (const void *)(desc + 12), 4);
+        memcpy(&first_thunk, (const void *)(desc + 16), 4);
+
+        if (orig_first_thunk == 0u && name_rva == 0u && first_thunk == 0u) {
+            break;
+        }
+        if (name_rva == 0u || name_rva >= size_of_image || first_thunk == 0u || first_thunk >= size_of_image) {
+            continue;
+        }
+        if (!is_mem_cstr_readable(ranges, n_ranges, base + name_rva, 128)) {
+            continue;
+        }
+        const char *dll_name = (const char *)(base + name_rva);
+        if (!is_target_pe_dll(dll_name)) {
+            continue;
+        }
+
+        uint32_t ilt_rva = orig_first_thunk ? orig_first_thunk : first_thunk;
+        if (ilt_rva >= size_of_image) continue;
+
+        for (uint32_t t = 0; t < MAX_PE_THUNKS; t++) {
+            uintptr_t ilt_off = (uintptr_t)ilt_rva + (uintptr_t)t * sizeof(uintptr_t);
+            uintptr_t iat_off = (uintptr_t)first_thunk + (uintptr_t)t * sizeof(uintptr_t);
+            if (ilt_off + sizeof(uintptr_t) > size_of_image || iat_off + sizeof(uintptr_t) > size_of_image) {
+                break;
+            }
+            if (!is_mem_readable(ranges, n_ranges, base + ilt_off, sizeof(uintptr_t)) ||
+                !is_mem_readable(ranges, n_ranges, base + iat_off, sizeof(uintptr_t))) {
+                break;
+            }
+
+            uintptr_t entry = 0;
+            memcpy(&entry, (const void *)(base + ilt_off), sizeof(entry));
+            if (entry == 0u) {
+                break;
+            }
+#if defined(__x86_64__)
+            if (entry & (1ULL << 63)) continue; /* import by ordinal */
+#else
+            if (entry & (1u << 31)) continue;   /* import by ordinal */
+#endif
+            if (entry + 3u > size_of_image) {
+                continue;
+            }
+            uintptr_t name_addr = base + entry + 2u; /* skip 2-byte Hint */
+            if (!is_mem_cstr_readable(ranges, n_ranges, name_addr, 128)) {
+                continue;
+            }
+            const char *fn_name = (const char *)name_addr;
+            if (patch_pe_iat_slot(fn_name, (void **)(base + iat_off))) {
+                patched++;
+            }
+        }
+    }
+
+    return patched;
+}
+
+static void patch_pe_modules(void) {
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return;
+
+    ProcMapRange *ranges = (ProcMapRange *)malloc(sizeof(ProcMapRange) * MAX_READABLE_RANGES);
+    uintptr_t *candidates = (uintptr_t *)malloc(sizeof(uintptr_t) * MAX_PE_CANDIDATES);
+    if (!ranges || !candidates) {
+        free(ranges);
+        free(candidates);
+        fclose(f);
+        return;
+    }
+
+    size_t n_ranges = 0;
+    size_t n_cands = 0;
+    char line[1024];
+
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long start = 0, end = 0, offset = 0;
+        char perms[16] = {0};
+        char mapped[512] = {0};
+        int n = sscanf(line, "%llx-%llx %15s %llx %*s %*s %511[^\n]", &start, &end, perms, &offset, mapped);
+        if (n < 4) continue;
+        if (perms[0] == 'r' && n_ranges < MAX_READABLE_RANGES) {
+            ranges[n_ranges].start = (uintptr_t)start;
+            ranges[n_ranges].end   = (uintptr_t)end;
+            n_ranges++;
+        }
+        if (n >= 5 && perms[0] == 'r' && offset == 0 && n_cands < MAX_PE_CANDIDATES) {
+            char *p = mapped;
+            while (*p == ' ') p++;
+            if ((str_ends_with_ci(p, ".exe") || str_ends_with_ci(p, ".dll")) && !is_wine_system_pe(p)) {
+                candidates[n_cands++] = (uintptr_t)start;
+            }
+        }
+    }
+    fclose(f);
+
+    for (size_t i = 0; i < n_cands; i++) {
+        g_hooks_pe += patch_pe_image_at(candidates[i], ranges, n_ranges);
+    }
+
+    free(candidates);
+    free(ranges);
+}
+
+/* --- ELF GOT/PLT patching across loaded shared objects --- */
 
 static int should_skip_module(const char *name) {
     if (!name || !name[0]) {
@@ -378,21 +891,14 @@ static int is_wine_module(const char *name) {
     return 0;
 }
 
-static int patch_got_slot(void **slot, void *replacement) {
-    if (!slot) {
-        return 0;
+static int detect_wine_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    (void)data;
+    if (is_wine_module(info->dlpi_name)) {
+        g_is_wine = 1;
+        return 1;
     }
-    if (__atomic_load_n(slot, __ATOMIC_RELAXED) == replacement) {
-        return 0;
-    }
-    uintptr_t ps = (uintptr_t)g_page_size;
-    uintptr_t page = (uintptr_t)slot & ~(ps - 1u);
-
-    if (mprotect((void *)page, (size_t)ps, PROT_READ | PROT_WRITE) != 0) {
-        return 0;
-    }
-    __atomic_store_n(slot, replacement, __ATOMIC_RELEASE);
-    return 1;
+    return 0;
 }
 
 static void *lookup_hook_for_symbol(const char *sym_name) {
@@ -402,6 +908,11 @@ static void *lookup_hook_for_symbol(const char *sym_name) {
     if (strcmp(sym_name, "clock_gettime") == 0) {
         return (void *)hook_clock_gettime;
     }
+#if defined(__i386__)
+    if (strcmp(sym_name, "__clock_gettime64") == 0 && g_real_clock_gettime64) {
+        return (void *)hook_clock_gettime64;
+    }
+#endif
     if (strcmp(sym_name, "gettimeofday") == 0) {
         return (void *)hook_gettimeofday;
     }
@@ -486,6 +997,10 @@ static int iter_phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
     int wine_mod = is_wine_module(info->dlpi_name);
     if (wine_mod) {
         g_is_wine = 1;
+        /* Mutual exclusion: avoid double scaling (2x * 2x = 4x) when PE IAT hooks are active */
+        if (g_skip_wine_elf) {
+            return 0;
+        }
     }
 
     if (should_skip_module(info->dlpi_name)) {
@@ -625,11 +1140,26 @@ static void init_shared_state(void) {
 
 __attribute__((visibility("default")))
 void decky_speedhack_rescan(void) {
-    dl_iterate_phdr(iter_phdr_cb, NULL);
+    if (!g_is_wine) {
+        dl_iterate_phdr(detect_wine_cb, NULL);
+    }
+
     SpeedhackState *s = __atomic_load_n(&g_state, __ATOMIC_ACQUIRE);
+    int want_pe = (s && (__atomic_load_n(&s->cfg_flags, __ATOMIC_RELAXED) & SH_CFG_PROTON_PE));
+
+    if (g_is_wine && want_pe) {
+        patch_pe_modules();
+    }
+
+    /* Skip Wine ELF GOT patching whenever PE IAT hooks succeeded to prevent double-scaling */
+    g_skip_wine_elf = (g_hooks_pe > 0) ? 1 : 0;
+
+    dl_iterate_phdr(iter_phdr_cb, NULL);
+
     if (s) {
         __atomic_store_n(&s->hooks_linux, g_hooks_linux, __ATOMIC_RELAXED);
         __atomic_store_n(&s->hooks_wine, g_hooks_wine, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->hooks_pe, g_hooks_pe, __ATOMIC_RELAXED);
         uint32_t flags = __atomic_load_n(&s->flags, __ATOMIC_RELAXED);
         if (g_is_wine) {
             flags |= SH_FLAG_IS_WINE;
@@ -637,6 +1167,9 @@ void decky_speedhack_rescan(void) {
 #if defined(__i386__)
         flags |= SH_FLAG_IS_32BIT;
 #endif
+        if (g_hooks_pe > 0) {
+            flags |= SH_FLAG_PE_MODE;
+        }
         __atomic_store_n(&s->flags, flags, __ATOMIC_RELAXED);
     }
 }
@@ -653,17 +1186,27 @@ static void speedhack_init(void) {
         g_self_base = (uintptr_t)dli.dli_fbase;
     }
 
-    g_real_clock_gettime = (clock_gettime_fn)dlsym(RTLD_NEXT, "clock_gettime");
-    g_real_gettimeofday  = (gettimeofday_fn)dlsym(RTLD_NEXT, "gettimeofday");
-    g_real_time          = (time_fn)dlsym(RTLD_NEXT, "time");
+    g_real_clock_gettime   = (clock_gettime_fn)dlsym(RTLD_NEXT, "clock_gettime");
+#if defined(__i386__)
+    g_real_clock_gettime64 = (clock_gettime64_fn)dlsym(RTLD_NEXT, "__clock_gettime64");
+#endif
+    g_real_gettimeofday    = (gettimeofday_fn)dlsym(RTLD_NEXT, "gettimeofday");
+    g_real_time            = (time_fn)dlsym(RTLD_NEXT, "time");
 
     /* Fallback to libc directly if RTLD_NEXT didn't resolve */
-    if (!g_real_clock_gettime || !g_real_gettimeofday || !g_real_time) {
+    if (!g_real_clock_gettime || !g_real_gettimeofday || !g_real_time
+#if defined(__i386__)
+        || !g_real_clock_gettime64
+#endif
+    ) {
         void *libc = dlopen("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
         if (libc) {
-            if (!g_real_clock_gettime) g_real_clock_gettime = (clock_gettime_fn)dlsym(libc, "clock_gettime");
-            if (!g_real_gettimeofday)  g_real_gettimeofday  = (gettimeofday_fn)dlsym(libc, "gettimeofday");
-            if (!g_real_time)          g_real_time          = (time_fn)dlsym(libc, "time");
+            if (!g_real_clock_gettime)   g_real_clock_gettime   = (clock_gettime_fn)dlsym(libc, "clock_gettime");
+#if defined(__i386__)
+            if (!g_real_clock_gettime64) g_real_clock_gettime64 = (clock_gettime64_fn)dlsym(libc, "__clock_gettime64");
+#endif
+            if (!g_real_gettimeofday)    g_real_gettimeofday    = (gettimeofday_fn)dlsym(libc, "gettimeofday");
+            if (!g_real_time)            g_real_time            = (time_fn)dlsym(libc, "time");
         }
     }
 
